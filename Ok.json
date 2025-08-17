@@ -1,0 +1,293 @@
+{
+  "name": "Auto DM Pro – IG Agent (Enterprise All-in-One)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ig-agent",
+        "responseMode": "onReceived"
+      },
+      "id": "1",
+      "name": "Webhook (IG)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [-1600, 0]
+    },
+    {
+      "parameters": {
+        "functionCode": "const body = $json || {};\n// Expecting: { sender_id, message, username, full_name, country }\nconst username = body.username || \"@unknown\";\nconst message = (body.message || \"\").trim();\nconst fullName = body.full_name || \"\";\nconst platform = \"Instagram\";\nconst country = body.country || \"\";\nconst igUserId = body.sender_id || \"\"; // PSID\n// --- Language detection (very light heuristics)\nlet lang = \"en\";\nif(/[\\u0600-\\u06FF]/.test(message)) lang = \"ar\";\nelse if(/[éèêàçùîôï]/i.test(message)) lang = \"fr\";\n// --- Lead scoring (very simple):\nlet score = 0; const msgLower = message.toLowerCase();\nif(/buy|purchase|pricing|price|اشتري|سعر|ثمن|acheter|prix/.test(msgLower)) score += 50;\nif(/today|now|اليوم|الآن|maintenant/.test(msgLower)) score += 30;\nif(/demo|call|موعد|اجتماع|appel/.test(msgLower)) score += 20;\nlet lead_tier = score >= 60 ? \"Hot\" : score >= 30 ? \"Warm\" : \"Cold\";\n// --- System prompt\nconst system = `You are Auto DM Pro – an Instagram AI Sales Agent.\\nGoals: qualify leads, answer questions, book demos, drive purchases.\\nOutput STRICT JSON only: { intent, confidence, next_message, required_fields, action, meeting_time, checkout_link, follow_up }.\\n- intents: [pricing, demo, support, not_interested, busy, other]\\n- action: [reply_only, request_fields, create_calendar_event, send_checkout_link, handoff_human, schedule_followup]\\nIf action=create_calendar_event => include meeting_time ISO (UTC).\\nIf action=send_checkout_link => include checkout_link (absolute URL).\\nIf action=schedule_followup => include follow_up text.\\nTone: concise, friendly, persuasive.\\nIMPORTANT: Reply language = ${lang}.`;\nconst user = `Lead: name=${fullName}, username=${username}, platform=${platform}, country=${country}, language=${lang}, lead_tier=${lead_tier}\\nUser message: ${message}`;\nreturn [{ json: { system, user, username, fullName, platform, country, lang, igUserId, rawMsg: message, lead_tier, lead_score: score } }];"
+      },
+      "id": "2",
+      "name": "Prepare Context + Detect Lang + Score",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [-1350, 0]
+    },
+    {
+      "parameters": {
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "method": "POST",
+        "responseFormat": "json",
+        "jsonParameters": true,
+        "sendHeaders": true,
+        "headerParametersJson": "={\"Authorization\":\"Bearer {{$env.OPENROUTER_API_KEY}}\",\"Content-Type\":\"application/json\"}",
+        "bodyParametersJson": "={\"model\":\"openrouter/auto\",\"messages\":[{\"role\":\"system\",\"content\":{{$json.system}}},{\"role\":\"user\",\"content\":{{$json.user}}}],\"temperature\":0.3,\"max_tokens\":400}"
+      },
+      "id": "3",
+      "name": "OpenRouter GPT",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [-1120, 0]
+    },
+    {
+      "parameters": {
+        "functionCode": "function safeParse(text){ try{ return JSON.parse(text);}catch(_){ return null;} }\nconst content = $json.choices?.[0]?.message?.content ?? \"{}\";\nlet obj = safeParse(content);\nif(!obj || typeof obj !== 'object'){\n  // Guard-rail fallback\n  obj = { intent: \"other\", confidence: 0.5, next_message: content, required_fields: [], action: \"reply_only\" };\n}\n// sanitize fields\nobj.intent = obj.intent || \"other\";\nobj.confidence = Number(obj.confidence ?? 0.5);\nobj.next_message = (obj.next_message || \"\").toString().slice(0, 1000);\nobj.required_fields = Array.isArray(obj.required_fields) ? obj.required_fields : [];\nobj.action = obj.action || \"reply_only\";\nif(obj.meeting_time){ try{ obj.meeting_time = new Date(obj.meeting_time).toISOString(); }catch(_){} }\nif(obj.checkout_link && typeof obj.checkout_link === 'string' && !/^https?:\\/\\//.test(obj.checkout_link)){\n  obj.checkout_link = `{{$env.CHECKOUT_BASE_URL}}`.replace(/\\/$/,\"\")+\"/\"+obj.checkout_link.replace(/^\\//,\"\");\n}\nreturn [{ json: Object.assign(obj, { igUserId: $json.igUserId, fullName: $json.fullName, username: $json.username, country: $json.country, lang: $json.lang, lead_tier: $json.lead_tier, lead_score: $json.lead_score }) }];"
+      },
+      "id": "4",
+      "name": "Ensure JSON + Sanitize",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [-900, 0]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "sheetId": "={{$env.SHEET_ID}}",
+        "range": "={{$env.SHEET_RANGE}}",
+        "options": { "valueInputMode": "RAW" },
+        "columns": [
+          "Timestamp","Full Name","Username","Platform","Country","Language","Lead Tier","Lead Score","Intent","Action","Confidence","Reply","Meeting Time","Checkout Link"
+        ],
+        "values": "={{[ new Date().toISOString(), $json.fullName || \"\", $json.username || \"\", \"Instagram\", $json.country || \"\", $json.lang || \"en\", $json.lead_tier || \"Cold\", $json.lead_score || 0, $json.intent || \"\", $json.action || \"\", $json.confidence || 0, $json.next_message || \"\", $json.meeting_time || \"\", $json.checkout_link || \"\" ]}}"
+      },
+      "id": "5",
+      "name": "Google Sheets: Log Lead",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 5,
+      "position": [-650, -200],
+      "credentials": { "googleApi": { "id": "={{$credentials.googleApi}}", "name": "Google Account" } }
+    },
+    {
+      "parameters": {
+        "conditions": { "string": [ { "value1": "={{$json.action}}", "operation": "equal", "value2": "create_calendar_event" } ] }
+      },
+      "id": "6",
+      "name": "IF: Calendar?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [-650, -10]
+    },
+    {
+      "parameters": {
+        "calendar": "={{$env.GOOGLE_CALENDAR_ID}}",
+        "start": "={{$json.meeting_time}}",
+        "end": "={{$json.meeting_time && new Date(new Date($json.meeting_time).getTime()+30*60000).toISOString()}}",
+        "summary": "Demo with {{$json.fullName}}",
+        "description": "IG lead: {{$json.username}} ({{$json.country}})"
+      },
+      "id": "7",
+      "name": "Google Calendar: Create Event",
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 2,
+      "position": [-410, -10],
+      "credentials": { "googleCalendarOAuth2Api": { "id": "={{$credentials.googleCalendarOAuth2Api}}", "name": "Google Calendar Account" } }
+    },
+    {
+      "parameters": {
+        "functionCode": "const when = $json.meeting_time ? new Date($json.meeting_time) : null;\nlet text;\nswitch ($json.lang){\n  case 'ar': text = when ? `تم حجز مكالمة مدتها 30 دقيقة بتاريخ ${when.toISOString()}. سأرسل لك الدعوة حالاً.` : `سأرتب لك مكالمة تعارف مدتها 30 دقيقة.`; break;\n  case 'fr': text = when ? `Appel de 30 min réservé pour ${when.toISOString()}. Je vous envoie l'invitation.` : `Je planifie un appel de 30 min.`; break;\n  default: text = when ? `30-min call booked for ${when.toISOString()}. I’ll send you the invite.` : `I’ll arrange a 30-min intro call.`; \n}\nreturn [{ json: Object.assign($json, { next_message: text }) }];"
+      },
+      "id": "8",
+      "name": "Build Calendar Reply (Localized)",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [-210, -10]
+    },
+    {
+      "parameters": {
+        "conditions": { "string": [ { "value1": "={{$json.action}}", "operation": "equal", "value2": "send_checkout_link" } ] }
+      },
+      "id": "9",
+      "name": "IF: Checkout?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [-650, 170]
+    },
+    {
+      "parameters": {
+        "functionCode": "let text;\nswitch ($json.lang){\n  case 'ar': text = `هذا رابط الدفع المباشر: ${$json.checkout_link || $env.DEFAULT_CHECKOUT_URL}`; break;\n  case 'fr': text = `Voici votre lien de paiement : ${$json.checkout_link || $env.DEFAULT_CHECKOUT_URL}`; break;\n  default: text = `Here’s your checkout link: ${$json.checkout_link || $env.DEFAULT_CHECKOUT_URL}`;\n}\nreturn [{ json: Object.assign($json, { next_message: text }) }];"
+      },
+      "id": "10",
+      "name": "Ensure Checkout Text (Localized)",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [-410, 170]
+    },
+    {
+      "parameters": {
+        "conditions": { "string": [ { "value1": "={{$json.action}}", "operation": "equal", "value2": "handoff_human" } ] }
+      },
+      "id": "11",
+      "name": "IF: Handoff?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [-650, 350]
+    },
+    {
+      "parameters": {
+        "channel": "leads-support",
+        "text": "Handoff needed → Lead {{$json.fullName}} ({{$json.username}}), lang={{$json.lang}}, tier={{$json.lead_tier}}\\nMsg: {{$json.next_message}}",
+        "as_user": true
+      },
+      "id": "12",
+      "name": "Slack: Notify Human",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 1,
+      "position": [-410, 320],
+      "credentials": { "slackApi": { "id": "={{$credentials.slackApi}}", "name": "Slack Account" } }
+    },
+    {
+      "parameters": {
+        "fromEmail": "yourbot@example.com",
+        "toEmail": "support@example.com",
+        "subject": "IG Lead requires manual follow-up",
+        "text": "Lead {{$json.fullName}} ({{$json.username}}) requires manual follow-up.\\nIntent: {{$json.intent}} | Tier: {{$json.lead_tier}} | Lang: {{$json.lang}}\\nSuggested reply: {{$json.next_message}}"
+      },
+      "id": "13",
+      "name": "Email: Notify Human",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 1,
+      "position": [-410, 380],
+      "credentials": { "smtp": { "id": "={{$credentials.smtp}}", "name": "SMTP Account" } }
+    },
+    {
+      "parameters": {
+        "conditions": { "string": [ { "value1": "={{$json.action}}", "operation": "equal", "value2": "schedule_followup" } ] }
+      },
+      "id": "14",
+      "name": "IF: Follow-up?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [-650, 540]
+    },
+    {
+      "parameters": { "interval": 24, "unit": "hours" },
+      "id": "15",
+      "name": "Wait 24h",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1,
+      "position": [-410, 540]
+    },
+    {
+      "parameters": {
+        "functionCode": "let text = $json.follow_up || $json.next_message || '';\nif(!text){\n  text = $json.lang==='ar' ? 'أطمّن عليك — هل لازلت مهتمًا؟' : $json.lang==='fr' ? 'Je reviens vers vous — toujours intéressé(e) ?' : 'Just checking in — still interested?';\n}\nreturn [{ json: Object.assign($json, { next_message: text.slice(0, 1000) }) }];"
+      },
+      "id": "16",
+      "name": "Build Follow-up Text",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [-210, 540]
+    },
+    {
+      "parameters": {
+        "url": "https://graph.facebook.com/v17.0/me/messages",
+        "method": "POST",
+        "jsonParameters": true,
+        "sendHeaders": true,
+        "headerParametersJson": "={\"Authorization\":\"Bearer {{$env.IG_PAGE_TOKEN}}\",\"Content-Type\":\"application/json\"}",
+        "bodyParametersJson": "={\"recipient\":{\"id\":\"{{$json.igUserId}}\"},\"message\":{\"text\":\"{{$json.next_message}}\"}}"
+      },
+      "id": "17",
+      "name": "IG DM: Send Message",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [-210, -200]
+    },
+    {
+      "parameters": {
+        "url": "https://graph.facebook.com/v17.0/me/messages",
+        "method": "POST",
+        "jsonParameters": true,
+        "sendHeaders": true,
+        "headerParametersJson": "={\"Authorization\":\"Bearer {{$env.IG_PAGE_TOKEN}}\",\"Content-Type\":\"application/json\"}",
+        "bodyParametersJson": "={\"recipient\":{\"id\":\"{{$json.igUserId}}\"},\"message\":{\"text\":\"{{$json.next_message}}\"}}"
+      },
+      "id": "18",
+      "name": "IG DM: Send Follow-up",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [-10, 540]
+    },
+    {
+      "parameters": {
+        "responseBody": "={{ { status: 'ok', routed_action: $json.action, lead_tier: $json.lead_tier } }}",
+        "responseCode": 200
+      },
+      "id": "19",
+      "name": "HTTP Respond",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [30, -40]
+    },
+    {
+      "parameters": {},
+      "id": "20",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [-1350, 280]
+    },
+    {
+      "parameters": {
+        "channel": "alerts-n8n",
+        "text": "n8n Error: {{$json.workflow.error.message}}",
+        "as_user": true
+      },
+      "id": "21",
+      "name": "Slack: Error Alert",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 1,
+      "position": [-1120, 260],
+      "credentials": { "slackApi": { "id": "={{$credentials.slackApi}}", "name": "Slack Account" } }
+    },
+    {
+      "parameters": {
+        "fromEmail": "n8n-alerts@example.com",
+        "toEmail": "engineering@example.com",
+        "subject": "n8n Workflow Error",
+        "text": "Workflow failed. Details: {{$json.workflow.error.message}}"
+      },
+      "id": "22",
+      "name": "Email: Error Alert",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 1,
+      "position": [-1120, 330],
+      "credentials": { "smtp": { "id": "={{$credentials.smtp}}", "name": "SMTP Account" } }
+    }
+  ],
+  "connections": {
+    "Webhook (IG)": { "main": [ [ { "node": "Prepare Context + Detect Lang + Score", "type": "main", "index": 0 } ] ] },
+    "Prepare Context + Detect Lang + Score": { "main": [ [ { "node": "OpenRouter GPT", "type": "main", "index": 0 } ] ] },
+    "OpenRouter GPT": { "main": [ [ { "node": "Ensure JSON + Sanitize", "type": "main", "index": 0 } ] ] },
+    "Ensure JSON + Sanitize": {
+      "main": [
+        [ { "node": "Google Sheets: Log Lead", "type": "main", "index": 0 },
+          { "node": "IF: Calendar?", "type": "main", "index": 0 },
+          { "node": "IF: Checkout?", "type": "main", "index": 0 },
+          { "node": "IF: Handoff?", "type": "main", "index": 0 },
+          { "node": "IF: Follow-up?", "type": "main", "index": 0 },
+          { "node": "IG DM: Send Message", "type": "main", "index": 0 },
+          { "node": "HTTP Respond", "type": "main", "index": 0 } ]
+      ]
+    },
+    "IF: Calendar?": { "main": [ [ { "node": "Google Calendar: Create Event", "type": "main", "index": 0 } ] ] },
+    "Google Calendar: Create Event": { "main": [ [ { "node": "Build Calendar Reply (Localized)", "type": "main", "index": 0 } ] ] },
+    "Build Calendar Reply (Localized)": { "main": [ [ { "node": "IG DM: Send Message", "type": "main", "index": 0 } ] ] },
+    "IF: Checkout?": { "main": [ [ { "node": "Ensure Checkout Text (Localized)", "type": "main", "index": 0 } ] ] },
+    "Ensure Checkout Text (Localized)": { "main": [ [ { "node": "IG DM: Send Message", "type": "main", "index": 0 } ] ] },
+    "IF: Handoff?": { "main": [ [ { "node": "Slack: Notify Human", "type": "main", "index": 0 }, { "node": "Email: Notify Human", "type": "main", "index": 0 } ] ] },
+    "IF: Follow-up?": { "main": [ [ { "node": "Wait 24h", "type": "main", "index": 0 } ] ] },
+    "Wait 24h": { "main": [ [ { "node": "Build Follow-up Text", "type": "main", "index": 0 } ] ] },
+    "Build Follow-up Text": { "main": [ [ { "node": "IG DM: Send Follow-up", "type": "main", "index": 0 } ] ] },
+    "Error Trigger": { "main": [ [ { "node": "Slack: Error Alert", "type": "main", "index": 0 }, { "node": "Email: Error Alert", "type": "main", "index": 0 } ] ] }
+  }
+}
